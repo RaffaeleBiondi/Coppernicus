@@ -84,7 +84,7 @@ Citations (status).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from coppernicus.project import SI_MAX_BITS, SI_MAX_EDGES, SiStimulus, check_si_stimulus
@@ -413,6 +413,45 @@ def _pwl_edges(ts: Sequence[float], vs: Sequence[float]) -> Optional[Tuple[Tuple
         edges.append((ts[k], "rising" if sign > 0 else "falling"))
         k = j
     return tuple(edges)
+
+
+# ----------------------------------------------------------------------- a line of a coupled group (0.7.0)
+
+#: When an IBIS driver that holds its level would switch (s): after the end of any run.
+HOLD_EDGE_S = 1e-3
+
+
+def complement(stimulus: Stimulus) -> Stimulus:
+    """The stimulus inverted: the same edge times with the other direction, every level 1 less it (the
+    drive of a pair's N line from P's)."""
+    flip = {"rising": "falling", "falling": "rising"}
+    s, wave = stimulus, stimulus.pwl
+    return replace(
+        s, edges=None if s.edges is None else tuple((t, flip[d]) for t, d in s.edges),
+        pwl=Pwl(wave.times_s, tuple(1.0 - v for v in wave.levels)),
+        initial_level_fraction_of_swing=1.0 - s.initial_level_fraction_of_swing,
+        bits=None if s.bits is None else tuple(1 - b for b in s.bits),
+        inverted=None if s.inverted is None else not s.inverted,
+        polarity_text=None if s.polarity_text is None else f"the complement of: {s.polarity_text}",
+        assumptions=s.assumptions + ("inverted: every level and edge is the complement",))
+
+
+def hold(level: str, stop_s: float) -> Stimulus:
+    """A driver that holds ``level`` ("low" or "high") for the whole run: no edge."""
+    if level not in ("low", "high"):
+        raise StimulusError(f"a held level is low or high, got {level!r}")
+    stop, x = _number("stop_s", stop_s, positive=True), 1.0 if level == "high" else 0.0
+    return Stimulus(kind="hold", edges=(), pwl=Pwl((0.0, stop), (x, x)), ramp_s=None, edge_10_90_s=None,
+                    stop_s=stop, initial_level_fraction_of_swing=x,
+                    assumptions=(f"held {level} by the driver's own model for the whole run",))
+
+
+def driver_edges(stimulus: Stimulus) -> Tuple[Tuple[float, str], ...]:
+    """The edges an IBIS driver model takes for ``stimulus``: its own; for a held level (which the model
+    has no form for) the one edge that would leave it, at :data:`HOLD_EDGE_S`."""
+    if stimulus.kind == "hold":
+        return ((HOLD_EDGE_S, "falling" if stimulus.initial_level_fraction_of_swing else "rising"),)
+    return stimulus.edges
 
 
 # ------------------------------------------------------------------------------- project key form

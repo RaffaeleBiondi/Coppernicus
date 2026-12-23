@@ -63,8 +63,16 @@
     for (const s of sections) if (x >= s.start_mm && x <= s.end_mm) hit = s;
     return hit;
   }
-  function z0Text(s) {                          // the Z0 profile's readout of a section
-    if (s.z_ohm === null || s.z_ohm === undefined) return "no Z0: no reference under this section";
+  function z0Text(s, name) {                    // an impedance profile's readout of a section
+    const q = name || "Z0";
+    if (s.z_ohm === null || s.z_ohm === undefined) return `no ${q}: no reference under this section`;
+    if (s.z_error_ohm !== undefined) {          // a pair's Zdiff or Zcm: the error in ohm, no extraction target
+      const e = s.z_error_ohm === null ? " (no error estimate)" : ` ± ${fmtNum(s.z_error_ohm)} Ω`;
+      const judged = s.verdict === "unjudged" ? "" : "; verdict " + String(s.verdict).replace(/_/g, " ");
+      return `${q} ${fmtNum(s.z_ohm)} Ω${e}${s.estimate_reliable ? "" : ", error not reliable"}; section ${s.layer}, `
+        + `${fmtNum(s.width_mm, 3)} mm wide${s.gap_mm === null ? "" : ", gap " + fmtNum(s.gap_mm, 3) + " mm"}, `
+        + `${fmtNum(s.start_mm, 5)} to ${fmtNum(s.end_mm, 5)} mm${judged}`;
+    }
     const band = s.z_low_ohm !== null && s.z_low_ohm !== undefined
       ? `${fmtNum(s.z_ohm)} Ω ± ${fmtNum(s.estimate_pct, 3)} % (${fmtNum(s.z_low_ohm)} to ${fmtNum(s.z_high_ohm)} Ω)`
       : `${fmtNum(s.z_ohm)} Ω (no estimate)`;
@@ -96,6 +104,13 @@
       try { build(item); } catch (e) { failed++; fail(item, e); }
     }
     return failed;
+  }
+  // [lo, hi] widened by the share f. A flat curve, or one flat but for rounding (a symmetric pair's common
+  // mode), gets a span of its own: ticks a rounding apart would never end.
+  function pad(lo, hi, f) {
+    const size = Math.max(Math.abs(lo), Math.abs(hi), 1);
+    const d = hi - lo > size * 1e-9 ? hi - lo : size * 0.1;
+    return [lo - d * f, hi + d * f];
   }
   // end pure
 
@@ -240,8 +255,6 @@
 
   Object.assign(shared, { COLORS, DASHES, svgEl, el, createFrame });
 
-  const pad = (lo, hi, f) => { const d = (hi - lo) || Math.max(Math.abs(hi), 1) * 0.1; return [lo - d * f, hi + d * f]; };
-
   function buildWaves(fig, data) {
     const body = fig.querySelector(".siplot-body"), bar = el("div", "siplot-bar"), read = el("p", "siplot-read");
     const hint = "Point at a curve for the time and voltage of its nearest sample. Drag a box to zoom, Ctrl or ⌘ + wheel to zoom about the pointer, double click to reset.";
@@ -273,6 +286,7 @@
     const { scale, unit } = timeUnit(Math.max(tMax - tMin, 1e-12));
     const [x0, x1] = tMax > tMin ? [tMin / scale, tMax / scale] : pad(tMin / scale, tMax / scale, 0.5);
     data.probes.forEach((p) => {
+      if (p.title) body.append(el("div", "siplot-title", p.title));
       const yr = finiteRange([...curves.map((c) => c.v[p.pin] || []), p.thresholds.map((t) => t.v), p.levels.map((t) => t.v)]);
       if (!yr) { body.append(el("p", "muted", `${p.pin}: no finite sample to draw.`)); return; }
       const [y0, y1] = pad(yr[0], yr[1], 0.06);
@@ -325,7 +339,8 @@
 
   function buildZ0(fig, data) {
     const body = fig.querySelector(".siplot-body"), bar = el("div", "siplot-bar"), read = el("p", "siplot-read");
-    const hint = "Point at the profile for the position, Z0 with its estimate and the section. Drag a box to zoom, Ctrl or ⌘ + wheel to zoom about the pointer, double click to reset.";
+    const q = data.quantity || "Z0";
+    const hint = `Point at the profile for the position, ${q} with its ${data.quantity ? "error" : "estimate"} and the section. Drag a box to zoom, Ctrl or ⌘ + wheel to zoom about the pointer, double click to reset.`;
     read.textContent = hint;
     const frames = [], resetBtn = el("button", "", "Reset zoom");
     resetBtn.type = "button";
@@ -339,7 +354,7 @@
       const marks = (x) => r.markers.filter((m) => x >= m.start_mm && x <= m.end_mm);
       body.append(el("div", "siplot-title", r.name));
       const frame = createFrame(body, {
-        height: 220, label: `Z0 profile of ${r.name}`, xLabel: "distance from the driver (mm of track)", yLabel: "Z0 (Ω)",
+        height: 220, label: `${q} profile of ${r.name}`, xLabel: data.xlabel || "distance from the driver (mm of track)", yLabel: `${q} (Ω)`,
         bounds: { x0: 0, x1: r.length_mm || 1, y0, y1 }, xFmt: (v) => fmtNum(v, 5), yFmt: (v) => fmtNum(v, 4),
         draw(g, X, Y, view, area) {
           r.markers.forEach((m) => {
@@ -349,14 +364,14 @@
           });
           r.sections.forEach((s) => {
             if (s.z_ohm === null || s.z_ohm === undefined) {
-              svgEl("rect", { class: "gap", x: X(s.start_mm), y: area.t, width: Math.max(1, X(s.end_mm) - X(s.start_mm)), height: area.b - area.t }, g);
+              svgEl("rect", { class: data.quantity ? "nodata" : "gap", x: X(s.start_mm), y: area.t, width: Math.max(1, X(s.end_mm) - X(s.start_mm)), height: area.b - area.t }, g);
               return;
             }
             if (s.z_low_ohm !== null && s.z_low_ohm !== undefined) {
               svgEl("rect", { class: "band", x: X(s.start_mm), y: Y(s.z_high_ohm), width: Math.max(1, X(s.end_mm) - X(s.start_mm)), height: Math.max(1, Y(s.z_low_ohm) - Y(s.z_high_ohm)) }, g);
             }
             const line = svgEl("line", { class: `step${hasLimits ? " " + s.verdict : ""}`, x1: X(s.start_mm), x2: X(s.end_mm), y1: Y(s.z_ohm), y2: Y(s.z_ohm) }, g);
-            if (s.accuracy !== "within") line.setAttribute("stroke-dasharray", "6 3");
+            if (s.dashed !== undefined ? s.dashed : s.accuracy !== "within") line.setAttribute("stroke-dasharray", "6 3");
           });
           limits.forEach((l) => {
             svgEl("line", { class: "th", x1: area.l, x2: area.r, y1: Y(l.v), y2: Y(l.v) }, g);
@@ -367,7 +382,7 @@
           const s = sectionAt(r.sections, xd), m = marks(xd);
           const over = m.length ? `; over ${m.map((k) => `${k.kind.replace(/_/g, " ")} ${k.items.join(" ")}`.trim()).join(", ")}` : "";
           if (!s) return m.length ? { x: xd, y: null, text: `${fmtNum(xd, 5)} mm${over.replace(/^;/, ":")}` } : null;
-          return { x: xd, y: s.z_ohm, text: `${fmtNum(xd, 5)} mm: ${z0Text(s)}${over}` };
+          return { x: xd, y: s.z_ohm, text: `${fmtNum(xd, 5)} mm: ${z0Text(s, q)}${over}` };
         },
         onText: (t) => { read.textContent = t || hint; },
       });

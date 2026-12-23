@@ -157,9 +157,10 @@ LOOP_MIN_HOLE_MM = 2e-3                    # a loop's hole (or routed sliver) th
 
 # Part kinds and roles
 RESISTOR, CAPACITOR, INDUCTOR, FERRITE_BEAD = "resistor", "capacitor", "inductor", "ferrite_bead"
-SERIES, SHUNT = "series", "shunt"
+SERIES, SHUNT, ACROSS = "series", "shunt", "across"
 _OPEN, _SHORTED = "open", "shorted"                 # listed as issues, not parts of the proposal
-_ROLE_WORDS = {SERIES: "a series part", SHUNT: "a shunt part", _OPEN: "a part with one pin on no net",
+_ROLE_WORDS = {SERIES: "a series part", SHUNT: "a shunt part", ACROSS: "a part across the pair",
+               _OPEN: "a part with one pin on no net",
                _SHORTED: "a part shorted by the copper"}
 GROUND, POWER = "ground", "power"                   # classify_nets' classes of reference nets
 
@@ -209,7 +210,7 @@ class Part:
     """A 2-pin R, C, L or FB on the channel: in series between two nets, or shunt to a reference."""
     ref: str
     kind: str                       # "resistor" | "capacitor" | "inductor" | "ferrite_bead"
-    role: str                       # "series" | "shunt"
+    role: str                       # "series" | "shunt" | "across" (to a pair's other line)
     from_value: str                 # the footprint's Value, as on the board
     pins: Tuple[str, str]           # its two pin numbers
     nets: Tuple[str, str]           # their nets, in that order (a shunt: the channel's first)
@@ -275,6 +276,9 @@ class ChannelProposal:
     # above or below it with copper under that stretch, seen from above (module docstring, "Copper
     # under the line"); the same copper as ``overlaps``. For the caller's checks.
     covers: Tuple[Tuple[str, str, str, float], ...] = ()
+    # the parts of ``propose_channel``'s ``across_parts`` on the channel's nets (role "across"), the channel's
+    # pin and net first
+    across_parts: Tuple[Part, ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -349,22 +353,31 @@ ASSUMPTIONS = (
 def propose_channel(board: Union[Board, BoardSnapshot], net: Optional[str] = None,
                     driver: Optional[str] = None,
                     window_mm: Optional[float] = None, *,
-                    measure_nets: Sequence[str] = ()) -> ChannelProposal:
+                    measure_nets: Sequence[str] = (),
+                    across_parts: Sequence[str] = ()) -> ChannelProposal:
     """The channel of ``net``, or of the net of the driver pin ``driver`` ("REF.PIN", e.g. "U3.F8"),
     through its 2-pin series parts (rules: module docstring); reference nets within ``window_mm``
     of its copper. ``measure_nets``: nets whose tracks, pads and vias are measured in
     :attr:`ChannelProposal.overlaps` too, whatever the seed calls them (the nets a channel's
-    ``reference_nets`` names); proposed or not, nothing else changes. Raises :class:`ChannelError`
-    for a net or pin the board does not have, for both or neither given, for a window that is not
-    positive, and for a driver pin that is a series or shunt part's; everything else the user must
-    see is an issue of the proposal."""
+    ``reference_nets`` names); proposed or not, nothing else changes. ``across_parts``: references of
+    parts between the two lines of a differential pair, confirmed by the user: neither crossed nor a
+    part of the channel, listed in :attr:`ChannelProposal.across_parts` and the assumptions. Raises
+    :class:`ChannelError` for a net or pin the board does not have, for both or neither given, for a
+    window that is not positive, and for a driver pin that is a series or shunt part's; everything
+    else the user must see is an issue of the proposal."""
     snap = board.snapshot if isinstance(board, Board) else board
     if (net is None) == (driver is None):
         raise ChannelError("Give a net or a driver pin (REF.PIN), not both")
     if window_mm is not None and not window_mm > 0.0:
         raise ChannelError(f"The reference window must be more than 0 mm, not {window_mm!r}")
     return _Proposer(snap).propose(net, driver, None if window_mm is None else float(window_mm),
-                                   tuple(measure_nets))
+                                   tuple(measure_nets), frozenset(across_parts))
+
+
+def across_note(part: Part) -> str:
+    """The assumption a part across a pair adds to each of its two lines."""
+    return (f"{part.ref} joins {part.nets[0]} and {part.nets[1]}, the two lines of a differential pair: not "
+            "walked through, not part of this line alone")
 
 
 def footprint_pins(board: Union[Board, BoardSnapshot], ref: str) -> Tuple[str, ...]:
@@ -459,8 +472,10 @@ class _Proposer:
                                         None if xy is None else float(xy[1])))
 
     def propose(self, net: Optional[str], driver: Optional[str],
-                window_mm: Optional[float], measure_nets: Tuple[str, ...] = ()) -> ChannelProposal:
+                window_mm: Optional[float], measure_nets: Tuple[str, ...] = (),
+                across: frozenset = frozenset()) -> ChannelProposal:
         snap = self.snap
+        self.across_refs, self.across = across, []
         if driver is not None:
             ref, dot, pin = driver.partition(".")
             pads = [p for p in snap.pads if p.footprint == ref and p.number == pin] if dot else []
@@ -527,7 +542,8 @@ class _Proposer:
         issues = tuple(sorted(self.issues, key=lambda i: order[i.severity]))
         return ChannelProposal(driver if driver is not None else start, tuple(nets), tuple(series),
                                tuple(shunt), endpoints, drv, candidates, receivers, references, issues,
-                               ASSUMPTIONS, window_mm, graphs, overlaps, covers)
+                               ASSUMPTIONS + tuple(across_note(p) for p in self.across), window_mm, graphs,
+                               overlaps, covers, tuple(self.across))
 
     def _walk(self, start: str):
         """Breadth-first from ``start`` through the series parts. Returns the nets in order, the
@@ -564,6 +580,11 @@ class _Proposer:
                     (pa, (na,)), (pb, (nb,)) = sorted(pins.items(), key=lambda kv: _natural(kv[0]))
                     if na != n:                                  # the channel's pin first
                         (pa, na), (pb, nb) = (pb, nb), (pa, na)
+                    if ref in self.across_refs and nb and nb != n:
+                        for q in pins:
+                            part_pins[(ref, q)] = _ROLE_WORDS[ACROSS]
+                        self.across.append(self._part(ref, kind, ACROSS, fp, (pa, pb), (na, nb)))
+                        continue
                     role = self._role(n, ref, kind, nb)
                     for q in pins:
                         part_pins[(ref, q)] = _ROLE_WORDS[role]

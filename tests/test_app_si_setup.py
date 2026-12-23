@@ -516,3 +516,59 @@ def test_setup_work_is_not_dropped_without_a_question():
         answer[0] = QMessageBox.Discard
         assert window.reload_board() and panel.draft() is None and asked == ["New channel not added"]
     ''')
+
+
+# A project with a pair (CLK, CLK_N) and two crosstalk groups; FREE is used by none of them.
+COUPLED = '''
+        import dataclasses
+        from coppernicus.project import SiAggressor, SiCrosstalk, SiPair
+        window.open_project(RELAXED)
+        app.processEvents()
+        si = window.project.si
+        clk = si.channels[0]
+        window.project.si = dataclasses.replace(
+            si, channels=[clk] + [dataclasses.replace(clk, name=n) for n in ("CLK_N", "AGG", "FREE")],
+            pairs=[SiPair("PAIR", "CLK", "CLK_N")],
+            crosstalk=[SiCrosstalk("G1", "PAIR", [SiAggressor("AGG", "rise")]), SiCrosstalk("G2", "AGG")])
+        held = (window.project.si.pairs, window.project.si.crosstalk)
+        window.dirty = False
+        panel.refresh(force=True)
+'''
+
+
+def test_a_project_with_pairs_and_groups_proposes_and_edits_a_draft():
+    """The one-channel copy that checks a proposal or a draft edit leaves the pairs and groups out; the
+    project keeps them."""
+    _run('''
+        #HELP
+        #COUPLED
+        panel.set_driver("U2.1")
+        wait_idle()
+        assert panel.draft() is not None, panel.status.text()
+        assert panel.draft().driver.pin == "U2.1"
+        tick(panel.driver_tick)                                   # an edit of the draft
+        assert panel.draft().driver.confirmed, panel.status.text()
+        assert panel.add_to_project(), panel.status.text()
+        assert (window.project.si.pairs, window.project.si.crosstalk) == held
+    '''.replace("        #COUPLED\n", COUPLED))
+
+
+def test_removing_a_channel_a_pair_or_group_uses_is_refused_naming_them():
+    _run('''
+        #HELP
+        #COUPLED
+        from PySide6.QtWidgets import QMessageBox
+        asked = []
+        QMessageBox.question = staticmethod(lambda parent, title, text, *a, **k:
+                                            asked.append(title) or QMessageBox.Yes)
+        for name, users in (("CLK", "pair PAIR"), ("CLK_N", "pair PAIR"),
+                            ("AGG", "crosstalk group G1, crosstalk group G2")):
+            panel.choose_channel(name)
+            panel.remove_button.click()
+            assert users in panel.status.text(), panel.status.text()
+            assert name in panel.channel_names() and not asked and not window.dirty
+        panel.choose_channel("FREE")
+        panel.remove_button.click()
+        assert asked and panel.channel_names() == ["CLK", "CLK_N", "AGG"], panel.status.text()
+        assert (window.project.si.pairs, window.project.si.crosstalk) == held
+    '''.replace("        #COUPLED\n", COUPLED))

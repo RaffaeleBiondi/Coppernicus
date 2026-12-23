@@ -381,6 +381,45 @@ class NetGraph:
         return self._cycle_edges
 
 
+@dataclass(frozen=True)
+class AcrossPart:
+    """A 2-pin part with one pin on each side of a pair (:func:`parts_across`): its reference and Value as on
+    the board, its ``pins`` ("REF.PIN") and their ``nets``, the first side's first."""
+    ref: str
+    value: str
+    pins: Tuple[str, str]
+    nets: Tuple[str, str]
+
+
+def parts_across(board: Union[Board, BoardSnapshot], nets_a: Sequence[str], nets_b: Sequence[str]
+                 ) -> Tuple[AcrossPart, ...]:
+    """Every footprint that joins the nets ``nets_a`` to the nets ``nets_b`` (a termination across a
+    differential pair), by reference: its numbered pads carry exactly two pin numbers, each on one net, one
+    on each side. A finding only: its Value is given as text, nothing is confirmed or used, and a 2-pin
+    connector on the pair is found too (the caller knows its ends). Raises :class:`TopologyError` for a net
+    named on both sides."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    side_a, side_b = set(nets_a), set(nets_b)
+    if side_a & side_b:
+        raise TopologyError(f"Net(s) {', '.join(sorted(side_a & side_b))} given on both sides of the pair")
+    pad_by_id = {p.id: p for p in snap.pads}
+    found = []
+    for fp in snap.footprints:
+        nets_of: Dict[str, set] = {}
+        for pad in (pad_by_id[i] for i in fp.pad_ids if i in pad_by_id):
+            if pad.number:
+                nets_of.setdefault(pad.number, set()).add(pad.net)
+        if len(nets_of) != 2 or any(len(nets) != 1 for nets in nets_of.values()):
+            continue
+        ends = [(f"{fp.reference}.{pin}", net) for pin, (net,) in nets_of.items()]
+        if ends[0][1] in side_b:
+            ends.reverse()
+        if ends[0][1] in side_a and ends[1][1] in side_b:
+            found.append(AcrossPart(fp.reference, fp.value, (ends[0][0], ends[1][0]),
+                                    (ends[0][1], ends[1][1])))
+    return tuple(sorted(found, key=lambda p: p.ref))
+
+
 def net_graph(board: Union[Board, BoardSnapshot], net: str) -> NetGraph:
     """The layer-aware graph of ``net`` (rules and issues: module docstring)."""
     snap = board.snapshot if isinstance(board, Board) else board

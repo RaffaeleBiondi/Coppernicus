@@ -35,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import test_si_build_group as grp
 import test_si_ibis_driver as drv_cases
 import test_si_mtl as mtl_cases
 import test_si_tline as tline_cases
@@ -48,6 +49,7 @@ from coppernicus.engine.si.circuit import (
     MTL,
     Capacitor,
     Circuit,
+    CoupledInductors,
     Pulse,
     Pwl,
     Resistor,
@@ -211,6 +213,104 @@ def test_gate_fem_coupled_microstrip_native_vs_ngspice(si_row):
     print(f"\nFEM coupled microstrip: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
     si_row("0.5-coupled", worst, GATE_SWING, case="FEM coupled microstrip")
     assert worst <= GATE_SWING
+
+
+# --------------------------------------------------------------- gate: coupled groups (0.7.0)
+#
+# Whole circuits of ``build_group``, exported and run in ngspice, at the step ``accept_transient`` takes for
+# the victim's peak. Two gates: 1 % of the swing on every probe, and 5 % of the victim's own peak on the
+# victim's probes (1 % of a swing can be all of a small noise).
+
+GATE_VICTIM_PEAK = 0.05
+
+
+def group_gate(built, victim, swing, stop):
+    """Both gates on ``built`` (a ``BuiltGroup``): (worst over every probe / swing, worst at the victim / its
+    peak, the peak in V)."""
+    assert built.circuit is not None, built.issues
+    victims = list(built.probes[victim].values())
+    h0 = si_solve.start_step(built.circuit, built.rise_s).h0_s
+    acc = si_solve.accept_transient(built.circuit, h0, stop, swing_v=swing, peak_probes=victims)
+    assert acc.within_target and acc.peak_within_target
+    net = export_spice(built.circuit, step_s=acc.step_s, stop_s=stop, step_points=True)
+    raw = run_ngspice(net)
+    t = acc.result.times_s
+    keep = t <= stop
+    err = {p: float(np.max(np.abs(v - np.interp(t, raw.times_s, raw.node_v(net, p)))[keep]))
+           for p, v in acc.result.node_voltages_v.items()}
+    worst, at_victim = max(err.values()) / swing, max(err[p] for p in victims) / acc.peak_v
+    print(f"\ngroup: h {acc.step_s:.3g} s, max |native - ngspice| = {worst:.3e} of the swing, "
+          f"{at_victim:.3e} of the victim's {acc.peak_v:.4g} V peak")
+    return worst, at_victim, acc.peak_v
+
+
+def assert_group_gate(built, victim, swing, stop):
+    worst, at_victim, peak = group_gate(built, victim, swing, stop)
+    assert peak > 5e-3 * swing                                # there is noise to compare
+    assert worst <= GATE_SWING and at_victim <= GATE_VICTIM_PEAK
+
+
+def three_unlike(r_per_m=grp.TINY_R, reverse_c=False):
+    ms = [grp.member(grp.channel(n, [grp.pad(0.6), grp.line(45, z), grp.pad(0.4)], r_per_m=r_per_m),
+                     drive=None if n == "B" else grp.EDGE, r_ohm=30.0, r_load=200.0)
+          for n, z in (("A", 55.0), ("B", 50.0), ("C", 62.0))]
+    c = ("C", 10, 40, True) if reverse_c else ("C", 10, 40)
+    return ms, [(29, ("A", 5, 35), ("B", 8, 37), c)], [grp.UNLIKE_3]
+
+
+@needs_ngspice
+def test_gate_group_of_three_unlike_lines_native_vs_ngspice():
+    """Three members, every self and mutual term different, one of them reversed, spans of unlike length."""
+    ms, sections, lcs = three_unlike(reverse_c=True)
+    assert_group_gate(grp.group(ms, sections, lcs), "B", grp.SWING, 2e-9)
+
+
+@needs_ngspice
+def test_gate_group_with_two_stretches_of_different_members_native_vs_ngspice():
+    """The victim runs beside one aggressor, then beside the other, and past a lumped 0.05 mm piece."""
+    ms, _, _ = three_unlike()
+    a_b, b_c = (tuple(m[np.ix_(k, k)] for m in grp.UNLIKE_3) for k in ([0, 1], [1, 2]))
+    built = grp.group(ms, [(15, ("A", 5, 20), ("B", 5, 20)), (12, ("B", 25, 37), ("C", 8, 20)),
+                           (0.05, ("A", 30, 30.05), ("B", 40, 40.05))], [a_b, b_c, a_b])
+    assert [s["how"] for s in built.sections] == ["line", "line", "lumped"]
+    assert any(isinstance(e, CoupledInductors) for e in built.circuit.elements)
+    assert_group_gate(built, "B", grp.SWING, 2e-9)
+
+
+@needs_ngspice
+def test_gate_group_with_dc_resistance_native_vs_ngspice():
+    """40 ohm/m on every conductor: several R_dc subsections in the coupled section."""
+    ms, sections, lcs = three_unlike(r_per_m=40.0)
+    built = grp.group(ms, sections, lcs)
+    assert sum(isinstance(e, MTL) for e in built.circuit.elements) > 1
+    assert_group_gate(built, "B", grp.SWING, 2e-9)
+
+
+@needs_ngspice
+@pytest.mark.parametrize("state", ["low", "high"])
+def test_gate_group_with_ibis_drivers_native_vs_ngspice(synthetic_model, state):
+    """The synthetic IBIS driver on both lines: the aggressor's rises, the victim's holds its level; the
+    receivers are small capacitors. One coupled section from pad to pad: ngspice sends every corner of the
+    IBIS tables through every ideal line as a breakpoint, and with more lines in a row they multiply (a run of
+    minutes); the gates above have the mixed circuits."""
+    dm = driver_model(synthetic_model, "typ")
+    t_r, _ = si_solve.ibis_rise_0_100_s(synthetic_model, ("typ",))
+    swing = si_solve.ibis_swing_v(dm.buffer)
+    ms = []
+    hold = [(1e-6, "rising" if state == "low" else "falling")]        # its first edge long after the run
+    for name, edges in (("A", [(0.0, "rising")]), ("B", hold)):
+        inp = grp.channel(name, [grp.pad(), grp.line(70), grp.pad()], r_per_m=5.0)
+
+        def drive(ref, node, edges=edges):
+            return dm.element(ref, node, edges).subcircuit
+
+        def receive(ref, node):
+            return Subcircuit(ref, "test_receiver", (node,), (), (Capacitor(f"{ref}.c", node, "0", 3e-12),))
+        ms.append(grp.G.GroupMember(name, inp, grp.B.ChannelEnds(
+            grp.B.ChannelEnd(inp.driver_pin, drive), (grp.B.ChannelEnd(inp.receiver_pins[0], receive),),
+            t_r)))
+    built = grp.group(ms, [(70, ("A", 0, 70), ("B", 0, 70))], [grp.pair_matrices(0.25, 0.18)])
+    assert_group_gate(built, "B", swing, 3e-9)
 
 
 # ------------------------------------------------------------------- gate: 0.4b driver in fixtures

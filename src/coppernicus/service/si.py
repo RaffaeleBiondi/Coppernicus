@@ -109,7 +109,7 @@ import warnings
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import coppernicus
 from coppernicus import signal_integrity as SI
@@ -161,7 +161,7 @@ from coppernicus.engine.si.topology import (
 from coppernicus.engine.si.topology import Path as NetPath
 from coppernicus.engine.si.xsection_accuracy import VALIDATED_ESTIMATE_FACTOR, ErrorControl
 from coppernicus.maps import safe_file_name, safe_name
-from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel
+from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel, propose_pairs
 from coppernicus.results import (
     SiChannelResult,
     SiCornerWaves,
@@ -385,6 +385,8 @@ def si_propose_channel(board, net: Optional[str] = None, driver: Optional[str] =
                   len(proposal.issues))
         proposal.issues.insert(at, missing)
     doc = SI.proposal_doc(proposal, b.name)
+    if found := _proposed_pair(b.nets(), doc["nets"], doc["project_entry"]["name"]):
+        doc["pair"] = found
     try:                                   # what we suggest must load as the user would paste it
         Project.from_dict({"board": b.name, "si": {"channels": [doc["project_entry"]]}})
     except ProjectError as e:
@@ -392,6 +394,23 @@ def si_propose_channel(board, net: Optional[str] = None, driver: Optional[str] =
                            "this is a bug in Coppernicus: please report it with the command you "
                            "ran") from None
     return json.loads(json.dumps(C.jsonable(doc), ensure_ascii=False, allow_nan=False))
+
+
+def _proposed_pair(board_nets: Sequence[str], channel_nets: Sequence[str],
+                   channel: str) -> Optional[Dict[str, Any]]:
+    """The differential pair that a net of the proposed channel looks to be half of, by its name
+    (:func:`coppernicus.project.propose_pairs`): the other net and the ``si: pairs:`` entry to paste,
+    ``confirmed`` false; None when no net does. ``p`` and ``n`` name channels: this side's is the
+    proposed one, the other side's the one its own proposal names after its net."""
+    pairs = propose_pairs(board_nets)
+    for net in channel_nets:
+        for p, n in pairs:
+            if net in (p, n):
+                other = n if net == p else p
+                ends = {"p": channel, "n": other} if net == p else {"p": other, "n": channel}
+                return {"other_net": other,
+                        "entry": {"name": p[:-1].rstrip("_") or p, **ends, "confirmed": False}}
+    return None
 
 
 def _no_stackup(board, window_mm: Optional[float], used_mm: float) -> Optional[Dict[str, Any]]:
@@ -440,6 +459,8 @@ class ChannelPlan:
     issues: List[Dict[str, Any]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     z0: Tuple[Optional[float], Optional[float]] = (None, None)
+    #: 0.7.0: the confirmed parts across the pair this channel is a line of (``propose_channel``'s)
+    across_parts: List[CH.Part] = field(default_factory=list)
 
 
 def _split_pin(text: str) -> Tuple[str, str]:
@@ -647,9 +668,12 @@ def _value_text(v) -> str:
     return next((f"{k} {getattr(v, k):g}" for k, _ in units if getattr(v, k) is not None), "no value")
 
 
-def _plan(board, ch: SiChannel, window_mm: Optional[float]
+def _plan(board, ch: SiChannel, window_mm: Optional[float], across_parts: Sequence[str] = ()
           ) -> Tuple[Optional[ChannelPlan], List[Tuple[str, str]]]:
-    """The channel's legs and routes, or its blockers ``(code, text)`` (module docstring)."""
+    """The channel's legs and routes, or its blockers ``(code, text)`` (module docstring). ``across_parts``
+    (references): the parts between this line and a differential pair's other one, for a caller that has
+    checked that the user confirmed them (``si_pair``): not crossed, kept in the plan, which
+    :func:`prepare_channel` reads. Any other part to another line blocks as before."""
     problems: List[Tuple[str, str]] = []
     warnings: List[str] = []
 
@@ -666,7 +690,8 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]
         return None, problems
     try:
         prop = CH.propose_channel(board, driver=ch.driver.pin, window_mm=window_mm,
-                                  measure_nets=[n for n in _listed_nets(ch) if n in board_nets])
+                                  measure_nets=[n for n in _listed_nets(ch) if n in board_nets],
+                                  across_parts=across_parts)
     except CH.ChannelError as e:
         bad(E.SI_CHANNEL_INVALID, f"driver {ch.driver.pin}: {e}")
         return None, problems
@@ -761,7 +786,8 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]
     if problems:
         return None, problems
     plan = ChannelPlan(ch.name, nets, ch.driver.pin, [r.pin for r in ch.receivers], parts, refs,
-                       issues=issues, warnings=warnings, z0=ch.limits.z0())
+                       issues=issues, warnings=warnings, z0=ch.limits.z0(),
+                       across_parts=list(prop.across_parts))
     try:
         _routes(plan, graphs, prop.nets[0], net_of)
     except ChannelBlocked as b:
@@ -1021,13 +1047,13 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
 
 
 def load_channels(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False,
-          verb: str = "export"):
+          verb: str = "export", across_parts: Optional[Mapping[str, Sequence[str]]] = None):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted, the blocked ones (:func:`_blocked`) and the project loader's
     warnings (Project.load's Python warnings are kept for the document, never issued: Step D); when
     every channel is blocked, one ServiceError names every blocker of every channel. ``one``: exactly
     one channel is wanted (``verb`` what it is wanted for, in the refusal); none named on a project of
-    several is refused before any is planned."""
+    several is refused before any is planned. ``across_parts``: channel name -> :func:`_plan`'s."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
@@ -1051,7 +1077,8 @@ def load_channels(project_path, channels: Optional[Sequence[str]], session: Sess
     plans, blockers = [], []
     for n in names:
         try:
-            plan, problems = _plan(board, project.si.channel(n), project.si.options.window_mm)
+            plan, problems = _plan(board, project.si.channel(n), project.si.options.window_mm,
+                                   (across_parts or {}).get(n, ()))
         except EngineError as e:
             plan, problems = None, [(E.SI_CHANNEL_BLOCKED, str(e))]
         if problems:
@@ -1416,7 +1443,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     accuracy target, ``t_r_note`` says where ``t_r_s`` came from (the channel's ``target``)."""
     legs: List[SiLeg] = []
     exts: List[Any] = []
-    assumptions: List[str] = []
+    assumptions: List[str] = [CH.across_note(p) for p in plan.across_parts]
     warnings = list(plan.warnings) + [w for w in (estimate.get("workers_warning"),) if w]
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
@@ -1772,6 +1799,33 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
         return None, f"the driver's edge could not be read ({text})"
 
 
+def channel_drive(board, project: Project, ch: SiChannel) -> Tuple[float, float, str]:
+    """What the channel's driver launches at most (0.7.0, the ranking of the nets beside a victim): its
+    largest swing (V) and its shortest 0-100 % edge (s) over its corners, and where they come from; its
+    stimulus plays no part. Raises :class:`ChannelBlocked` (an IBIS file's :class:`_IbisProblem`) when the
+    driver has no model or its model cannot be used."""
+    from coppernicus.engine.si import solve as so
+    d = ch.driver
+    if d is None or (not d.model and d.simple is None):
+        raise ChannelBlocked(E.SI_CHANNEL_INVALID, f"channel {ch.name}: its driver has no model")
+    if not d.model:
+        return (d.simple.v_high_v - d.simple.v_low_v, so.rise_0_100_s(d.simple.edge_10_90_s),
+                f"channel {ch.name}: simple driver {d.pin}")
+    files = ibis_files(project, [d.model])[d.model]
+    pins = CH.footprint_pins(board, _split_pin(d.pin)[0])
+    found = []
+    for c in (list(d.corners) or list(IBIS_CORNERS)):
+        end = _ibis_end(files, d.pin, d.buffer, c, role="driver", board_pins=pins)
+        try:
+            found.append((so.ibis_swing_v(end.buffer), _ibis_ramp_0_100_s(end.assembled.model, c)[0]))
+        except ValueError as e:
+            raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {d.model}, driver {d.pin} at the {c} corner: "
+                               f"{e}", "choose another buffer: its edge time cannot be read") from None
+    return (max(v for v, _ in found), min(t for _, t in found),
+            f"channel {ch.name}: IBIS model {d.model}, buffer {d.buffer}, the largest swing and the shortest "
+            "edge of its corners")
+
+
 def target_edges(board, project: Project,
                  plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
     """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
@@ -2125,6 +2179,10 @@ class PreparedChannel:
     # computed what the cells change on this corner's circuit (0.6.2, _cells_waveform)
     segmentation_pct_of_swing: Optional[float] = None
     line_pieces: Tuple[Any, ...] = ()       # 0.6.2: TLine -> the pieces its cell joins (built_pieces)
+    # 0.7.0 (coupled groups, drive_ends): this corner's driver and receivers for any stimulus, and the
+    # driver's own edge as build_stimulus takes it ({"edge_10_90_s": ...} or {"ramp_0_100_s": ...})
+    ends_for: Optional[Callable[[Any], Any]] = field(default=None, repr=False, compare=False)
+    edge: Dict[str, float] = field(default_factory=dict)
 
 
 def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
@@ -2444,7 +2502,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
             progress(f"{plan.name}: building the circuit")
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
                                   workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
-                                  cancelled=cancelled, extractions=by_path)
+                                  cancelled=cancelled, extractions=by_path,
+                                  across_parts=[p.ref for p in plan.across_parts])
         check_cancel(cancelled, what)
         if inputs.blocked:
             raise ChannelBlocked(E.SI_CHANNEL_BLOCKED,
@@ -2459,18 +2518,23 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
 
-    def driver(name, node):
-        return simple_driver(name, node, r_out_ohm=d.r_out_ohm, v_high_v=d.v_high_v, v_low_v=d.v_low_v,
-                             edge_10_90_s=d.edge_10_90_s, c_comp_f=d.c_comp_f, stimulus=stim)
+    def driver_of(s):
+        def make(name, node):
+            return simple_driver(name, node, r_out_ohm=d.r_out_ohm, v_high_v=d.v_high_v, v_low_v=d.v_low_v,
+                                 edge_10_90_s=d.edge_10_90_s, c_comp_f=d.c_comp_f, stimulus=s)
+        return make
 
     def receiver_of(r):
         def make(name, node):
             return simple_receiver(name, node, c_in_f=float(r.c_in_f), thresholds=r.thresholds).subcircuit
         return make
-    try:
-        ends = B.ChannelEnds(B.ChannelEnd(ch.driver.pin, driver),
+
+    def ends_for(s):
+        return B.ChannelEnds(B.ChannelEnd(ch.driver.pin, driver_of(s)),
                              tuple(B.ChannelEnd(r.pin, receiver_of(r)) for r in ch.receivers), rise_s=t_r)
-        built = B.build_channel(inputs, ends=ends, copper_temp_c=temp_c, waveform_error_pct_of_swing=pct)
+    try:
+        built = B.build_channel(inputs, ends=ends_for(stim), copper_temp_c=temp_c,
+                                waveform_error_pct_of_swing=pct)
     except (SimpleModelError, B.BuildError) as e:
         raise ChannelBlocked(E.SI_CHANNEL_INVALID, f"cannot be built: {e}") from None
     if built.blocked:
@@ -2531,7 +2595,36 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
                            corners, thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions,
                            warnings, arrival, extracted=extracted,
                            segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
-                           line_pieces=_line_pieces(settings, inputs, built))
+                           line_pieces=_line_pieces(settings, inputs, built), ends_for=ends_for,
+                           edge={"edge_10_90_s": d.edge_10_90_s})
+
+
+#: What :func:`drive_ends` can make a channel's driver do.
+DRIVES = ("own", "inverted", "low", "high", "rise", "fall")
+
+
+def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: float = 0.0
+               ) -> Tuple[Any, Any]:
+    """The driver and receivers of a prepared channel at ``corner`` (a channel of simple ends: its one
+    corner, whatever is asked) with another drive, for a circuit of several channels (0.7.0):
+    (``engine.si.build.ChannelEnds``, the ``Stimulus``). ``drive``: "own", the channel's stimulus;
+    "inverted", its complement (a pair's N line, prepared with P's stimulus); "low" or "high", held by the
+    driver's own model for the whole run (a victim); "rise" or "fall", one edge of the driver's own speed
+    starting at ``delay_s`` (an aggressor)."""
+    from coppernicus.engine.si import stimulus as ST
+    if drive not in DRIVES:
+        raise ValueError(f"drive must be one of {', '.join(DRIVES)}, not {drive!r}")
+    v = r.views.get(corner, r)
+    if drive in ("own", "inverted"):
+        stim = v.stimulus if drive == "own" else ST.complement(v.stimulus)
+    elif drive in ("low", "high"):
+        stim = ST.hold(drive, v.window_stop_s)
+    else:                                                  # the ramp ends inside the stimulus' own stop
+        room = 2.0 * max(v.edge.values())
+        stim = ST.build_stimulus({"kind": "step", "delay_s": float(delay_s),
+                                  "stop_s": float(delay_s) + v.window_stop_s + room}, **v.edge)
+        stim = stim if drive == "rise" else ST.complement(stim)
+    return v.ends_for(stim), stim
 
 
 def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -2722,6 +2815,10 @@ def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]
             last[0] = n
             progress(f"{text}: {n} %")
     return report
+
+
+#: 0.7.0: the two for the services of several channels (``si_group``)
+batch_lines, percent = _batch_lines, _percent
 
 
 def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, cancelled: Cancel, reuse=None):
@@ -3287,7 +3384,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         simple_driver,
         simple_receiver,
     )
-    from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
+    from coppernicus.engine.si.stimulus import StimulusError, build_stimulus, driver_edges
     ch = project.si.channel(plan.name)
     opts = project.si.options
     d = ch.driver
@@ -3304,7 +3401,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     for c in corners:                      # every corner assembled before anything is extracted
         ends[c] = {**({d.pin: end(d.pin, d.model, d.buffer, c, "driver")} if d.model else {}),
                    **{x.pin: end(x.pin, x.model, x.buffer, c, "receiver") for x in ch.receivers if x.model}}
-    stims, t_r_c, notes = {}, {}, {}
+    stims, t_r_c, notes, edges = {}, {}, {}, {}
     ramp_warn: List[str] = []              # Step E fix M1
     for c in corners:
         if d.model:
@@ -3324,6 +3421,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
             stims[c] = build_stimulus(ch.stimulus, **kw)
         except StimulusError as e:
             raise ChannelBlocked(E.SI_CHANNEL_INVALID, f"stimulus: {e}") from None
+        edges[c] = kw
         if not stims[c].edges:
             raise ChannelBlocked(E.SI_CHANNEL_INVALID, "the stimulus has no edge list (a pwl that is not a "
                            "series of full-swing transitions): nothing to measure; use a step, pulse, clock, "
@@ -3357,7 +3455,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     if reused is None:
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
                                   workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
-                                  cancelled=cancelled, extractions=by_path)
+                                  cancelled=cancelled, extractions=by_path,
+                                  across_parts=[p.ref for p in plan.across_parts])
         check_cancel(cancelled, what)
         if inputs.blocked:
             raise ChannelBlocked(E.SI_CHANNEL_BLOCKED,
@@ -3372,11 +3471,10 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
 
-    def driver_of(c: str):
-        stim = stims[c]
+    def driver_of(c: str, stim):
         if d.model:
             e = ends[c][d.pin]
-            return lambda name, node: e.driver.element(name, node, stim.edges,
+            return lambda name, node: e.driver.element(name, node, driver_edges(stim),
                                                        package=e.assembled.package).subcircuit
         s = d.simple
         return lambda name, node: simple_driver(name, node, r_out_ohm=s.r_out_ohm, v_high_v=s.v_high_v,
@@ -3390,14 +3488,17 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                                     package=e.assembled.package).subcircuit
         return lambda name, node: simple_receiver(name, node, c_in_f=float(x.c_in_f),
                                                   thresholds=x.thresholds).subcircuit
+
+    def ends_for(c: str):
+        return lambda stim: B.ChannelEnds(B.ChannelEnd(d.pin, driver_of(c, stim)),
+                                          tuple(B.ChannelEnd(x.pin, receiver_of(c, x)) for x in ch.receivers),
+                                          rise_s=t_r)
     built, thresholds, th_notes, overshoot, levels, starts = {}, {}, [], {}, {}, {}
     th_by: Dict[str, List[str]] = {}      # Step E fix M3: each corner's threshold notes
     for c in order:
         try:
-            ce = B.ChannelEnds(B.ChannelEnd(d.pin, driver_of(c)),
-                               tuple(B.ChannelEnd(x.pin, receiver_of(c, x)) for x in ch.receivers),
-                               rise_s=t_r)
-            built[c] = B.build_channel(inputs, ends=ce, copper_temp_c=temp_c, waveform_error_pct_of_swing=pct)
+            built[c] = B.build_channel(inputs, ends=ends_for(c)(stims[c]), copper_temp_c=temp_c,
+                                       waveform_error_pct_of_swing=pct)
         except IbisDriverError as e:
             raise _IbisProblem(E.SI_IBIS_INVALID, f"the {c} corner cannot be built: {e}",
                                HINTS[E.SI_IBIS_INVALID]) from None
@@ -3502,7 +3603,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                    levels[c][1], loss, estimate, pct, corner_notes(c), warnings, arrival,
                                    overshoot=overshoot[c],
                                    segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
-                                   line_pieces=_line_pieces(settings, inputs, built[c]))
+                                   line_pieces=_line_pieces(settings, inputs, built[c]),
+                                   ends_for=ends_for(c), edge=edges[c])
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
@@ -3602,10 +3704,15 @@ def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -
     return out
 
 
+#: 0.7.0: for the services of several channels
+check_spice_suffix, spice_path, ascii_text = _check_spice_suffix, _spice_path, _ascii
+
+
 def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: Optional[str] = None,
                     confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
                     progress: Progress = None, cancelled: Cancel = None,
-                    session: Optional[Session] = None, target_pct: Optional[float] = None) -> Dict[str, Any]:
+                    session: Optional[Session] = None, target_pct: Optional[float] = None,
+                    group: Optional[str] = None, pair: Optional[str] = None) -> Dict[str, Any]:
     """The ngspice netlist of one SI channel and corner (Task 2.7, spec D13), as ``coppernicus si export
     --spice PATH --json`` prints it: the channel (``channel``; None when the project has one) checked,
     extracted, built and solved as :func:`solve_si` does, then its built circuit written at that
@@ -3625,8 +3732,23 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
     versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
     Coppernicus never runs the netlist (D1). ``target_pct``: the accuracy target (0.6.x Task 3.2,
-    :func:`run_target`)."""
+    :func:`run_target`). ``group`` (0.7.0): a crosstalk group's circuit instead of a channel's
+    (``service.si_crosstalk.export_group_spice``); ``pair``: a differential pair's
+    (``service.si_pair.export_pair_spice``)."""
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
+    if sum(x is not None for x in (channel, group, pair)) > 1:
+        raise ServiceError(E.INVALID_INPUT, "a netlist is of one channel, one crosstalk group or one pair",
+                           "give one of channel, group and pair")
+    if pair is not None:
+        from coppernicus.service.si_pair import export_pair_spice
+        return export_pair_spice(project, pair, path, corner=corner, confirm_large=confirm_large,
+                                 out_dir=out_dir, workers=workers, progress=progress, cancelled=cancelled,
+                                 session=session, target_pct=target_pct)
+    if group is not None:
+        from coppernicus.service.si_crosstalk import export_group_spice
+        return export_group_spice(project, group, path, corner=corner, confirm_large=confirm_large,
+                                  out_dir=out_dir, workers=workers, progress=progress, cancelled=cancelled,
+                                  session=session, target_pct=target_pct)
     t0 = time.perf_counter()
     session = session or Session()
     if path is not None:                   # before any work (review S M8)

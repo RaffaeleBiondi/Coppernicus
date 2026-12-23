@@ -1,0 +1,304 @@
+"""The crosstalk service (0.7.0) with the real engine, on small synthetic boards at the quick level: the noise
+of a whole group against the exact solution of the pair (``si_refs.crosstalk``), and the cases where a line
+hidden or left out would make a pass wrong."""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import numpy as np
+import pytest
+from si_refs import crosstalk as xt
+from si_refs import lattice
+from test_si_group import EDGE_10_90_S, LENGTH_MM, R_OUT, SWING_V, channel, confirmed, parallel
+
+from coppernicus import crosstalk_results as X
+from coppernicus.engine import synthetic as SY
+from coppernicus.engine.si import coupled
+from coppernicus.project import Project
+from coppernicus.service import ServiceError
+from coppernicus.service import si as S
+from coppernicus.service import si_crosstalk as XT
+from coppernicus.service import si_group as G
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "si"
+OTHER = {"swing_v": SWING_V, "edge_10_90_s": EDGE_10_90_S, "confirmed": True}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _own_cache(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache")))
+        mp.setattr(SY.SiLine, "PAD", 0.2)               # small pads: a line's end is an end
+        yield
+
+
+def project(folder, lines, names, *, planes=(SY.IN1,), **group):
+    """``lines`` with a channel on each of ``names``, none with a stimulus, and the group G on VIC."""
+    SY.save_snapshot(SY.lines_board("si_crosstalk", lines, planes=planes), folder / "board.kipi.json")
+    channels = [confirmed({k: v for k, v in channel(i, n).items() if k != "stimulus"})
+                for i, n in enumerate(lines, 1) if n in names]
+    cfg = {"name": "G", "victim": "VIC", "aggressors": "auto", "other_nets": OTHER, **group}
+    path = folder / "p.coppernicus.yml"
+    Project.from_dict({"board": "board.kipi.json", "si": {"channels": channels, "crosstalk": [cfg]}},
+                      path).save(path)
+    return path
+
+
+def solve(path, **kw):
+    doc = XT.solve_crosstalk(path, quick=True, workers=1, out_dir=path.parent / "out", **kw)
+    return doc["groups"][0]
+
+
+def striplines(*nets, pitch=0.25):
+    """Lines side by side on In2.Cu, between two planes."""
+    return {n: [(SY.IN2, ((0.0, k * pitch), (LENGTH_MM, k * pitch)))] for k, n in enumerate(nets)}
+
+
+STRIP = {"planes": (SY.IN1, SY.B)}
+
+
+def by_net(g):
+    return {a["net"]: a for a in g["aggressors"]}
+
+
+# ---------------------------------------------------------------------- against the exact solution
+
+def test_the_noise_of_a_group_is_the_exact_solution_of_the_pair(tmp_path, monkeypatch):
+    seen, solving = [], coupled.section_matrices
+    monkeypatch.setattr(coupled, "section_matrices",
+                        lambda *a, **k: seen.append(solving(*a, **k)) or seen[-1])
+    held = S.SiHeld()
+    path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"))
+    g = solve(path, held=held)
+    ((m,),) = seen
+    ell, c = (0.5 * (a + a[::-1, ::-1]) for a in (m.l_h_per_m, m.c_f_per_m))
+    ends = xt.PiTermination(R_OUT), xt.PiTermination(1e9)
+    assert [(r["victim_state"], r["aggressor_edge"]) for r in g["runs"]] == [
+        ("low", "rising"), ("low", "falling"), ("high", "rising"), ("high", "falling")]
+    for run, w in zip(g["runs"], held.waves["G"], strict=True):
+        v0, v1 = (0.0, SWING_V) if run["aggressor_edge"] == "rising" else (SWING_V, 0.0)
+        exact = xt.symmetric_pair_voltages(
+            np.asarray(w.times_s), l_h_per_m=ell, c_f_per_m=c, length_m=LENGTH_MM * 1e-3, near=ends[0],
+            far=ends[1], source=lattice.Ramp(v0_v=v0, v1_v=v1, t0_s=0.0, rise_s=EDGE_10_90_S / 0.8))
+        near, far = run["ends"]
+        for end, true in ((near, exact.near_2_v), (far, exact.far_2_v)):
+            assert end["level_v"] == pytest.approx(0.0 if run["victim_state"] == "low" else SWING_V)
+            assert end["peak_above_v"] == pytest.approx(true.max(), rel=0.05)
+            assert end["peak_below_v"] == pytest.approx(-true.min(), rel=0.05)
+    peaks = [r["ends"][1][k] for r in g["runs"] for k in ("peak_above_v", "peak_below_v")]
+    assert g["worst"]["peak_v"] == max(peaks) > 0.04
+    assert g["runs"][1]["step_s"] == g["runs"][0]["step_s"]                 # the first run's step, reused
+    assert by_net(g)["AGG"]["sections"][0]["path"] == 0 and 0 in held.walks["G"]
+
+
+def test_what_no_section_holds_is_added_by_the_estimate(tmp_path, monkeypatch):
+    """Over the pads at both ends there is no coupled section. Without the ranking's trace nobody can say how
+    much that is, and nothing passes."""
+    path = project(tmp_path, striplines("VIC", "AGG", pitch=0.35), ("VIC", "AGG"),
+                   limits={"noise_peak_v": 0.2}, **STRIP)
+    g = solve(path)
+    assert g["verdict"] == "pass" and g["doubts"] == []
+    (a,) = g["aggressors"]
+    whole = X.open_end_v(a) + X.open_end_error_v(a)
+    assert 0.0 < g["noise"]["pads_vias_v"] < 0.2 * whole
+    assert 0.9 * X.open_end_v(a) < g["inside_v"] <= X.open_end_v(a) * (1 + 1e-9)
+    rank = XT.rank_aggressors
+    monkeypatch.setattr(XT, "rank_aggressors", lambda *a, **k: dataclasses.replace(rank(*a, **k), trace=None))
+    g = solve(path)
+    assert g["verdict"] == "not_judged" and g["doubts"] == []
+    assert g["noise"]["pads_vias_v"] is None and "pads and vias" in g["not_judged"][0]["reason"]
+
+
+def test_a_neighbour_beside_the_victim_s_via_counts(tmp_path):
+    """The victim changes layer next to the aggressor's via: no section there, more in the estimate."""
+    def lines(vias):
+        out = {}
+        for k, net in enumerate(("VIC", "AGG")):
+            y = 0.7 * k
+            out[net] = ([(SY.F, ((0.0, y), (15.0, y))), (SY.B, ((15.0, y), (30.0, y)))] if vias
+                        else [(SY.F, ((0.0, y), (30.0, y)))])
+        return out
+    found = []
+    for vias in (False, True):
+        folder = tmp_path / str(vias)
+        folder.mkdir()
+        found.append(solve(project(folder, lines(vias), ("VIC", "AGG"), planes=(SY.IN1, SY.IN2))))
+    assert found[1]["noise"]["pads_vias_v"] > 2.0 * found[0]["noise"]["pads_vias_v"] > 0.0
+
+
+# ---------------------------------------------------------------------- a series capacitor
+
+def with_capacitor(folder, **group):
+    """VIC, AC and AGG side by side; AC has a capacitor in the middle, its second net AC_B."""
+    lines = {**parallel("VIC", "AGG"), "AC": [(SY.F, ((0.0, -0.7), (14.5, -0.7)))],
+             "AC_B": [(SY.F, ((15.5, -0.7), (LENGTH_MM, -0.7)))]}
+
+    def extra(b):
+        for pin, net, x in (("1", "AC", 14.5), ("2", "AC_B", 15.5)):
+            b.square_pad("C1", pin, net, x, -0.7, 0.2, value="100n",
+                         lib_id="Capacitor_SMD:C_0402_1005Metric")
+    SY.save_snapshot(SY.lines_board("si_capacitor", lines, extra=extra), folder / "board.kipi.json")
+    c1 = {"capacitance_f": 1e-7, "from_value": "100n", "confirmed": True}
+    ac = channel(3, "AC", series_parts={"C1": c1})
+    ac["receivers"][0]["pin"] = "R4.1"
+    channels = [confirmed({k: v for k, v in c.items() if k != "stimulus"})
+                for c in (channel(1, "VIC"), channel(2, "AGG"), ac)]
+    cfg = {"name": "G", "victim": "VIC", "aggressors": "auto", "other_nets": OTHER, **group}
+    path = folder / "p.coppernicus.yml"
+    Project.from_dict({"board": "board.kipi.json", "si": {"channels": channels, "crosstalk": [cfg]}},
+                      path).save(path)
+    return path
+
+
+@pytest.mark.parametrize("group", [
+    {"victim": "AC"}, {"aggressors": [{"channel": "AC", "direction": "rise"}]}])
+def test_a_series_capacitor_is_refused_before_any_extraction(tmp_path, monkeypatch, group):
+    path = with_capacitor(tmp_path, **group)
+    found = solve(path, find_only=True)                      # the neighbours are still ranked
+    expected = {"VIC"} if "victim" in group else {"AGG", "AC", "AC_B"}
+    assert expected <= {a["net"] for a in found["aggressors"]}
+    for call in ("rank_aggressors", "_extraction_estimate", "_prepare"):
+        monkeypatch.setattr(XT, call, lambda *a, **k: pytest.fail("nothing may be extracted"))
+    with pytest.raises(ServiceError, match="AC: series capacitor C1") as e:
+        solve(path)
+    assert "--find-only" in e.value.hint
+
+
+def test_a_neighbour_with_a_series_capacitor_stays_in_the_list_and_blocks_a_pass(tmp_path):
+    g = solve(with_capacitor(tmp_path, limits={"noise_peak_v": 5.0}))
+    a = by_net(g)["AC"]
+    assert a["state"] == "no_channel" and "series capacitor C1" in a["reason"]
+    assert by_net(g)["AGG"]["state"] == "simulated" and "AC_B" in by_net(g)
+    assert g["verdict"] == "not_judged" and [d for d in g["doubts"] if "series capacitor C1" in d]
+
+
+def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
+    """Synthetic 3.3 V buffers without a stimulus on two lines, each corner with its own swing and Vinl; the
+    corner with the shortest edge is solved first, the runs are listed in the corners' order."""
+    from coppernicus.service import ibis as LIB
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path / "ibis"))
+    LIB.import_ibis(str(EXAMPLES / "synthetic_io33.ibs"))
+    (tmp_path / "board").mkdir()
+    path = project(tmp_path / "board", parallel("VIC", "AGG"), ("VIC", "AGG"))
+    p, example = Project.load(path), Project.load(EXAMPLES / "si-ibis.coppernicus.yml").si
+    p.si.models = [dataclasses.replace(m, package_model="", package_pkg=None) for m in example.models]
+    ends = example.channels[0]
+    for ch in p.si.channels:
+        ch.driver = dataclasses.replace(ends.driver, pin=ch.driver.pin)
+        ch.receivers = [dataclasses.replace(ends.receivers[0], pin=ch.receivers[0].pin)]
+    solved, run = [], XT._solve_run
+    monkeypatch.setattr(XT, "_solve_run", lambda ctx, g, spec, *a: solved.append(spec.corner) or run(
+        ctx, g, spec, *a))
+    p.save(path)
+    g = solve(path)
+    assert list(dict.fromkeys(r["corner"] for r in g["runs"])) == ["typ", "min", "max"]
+    assert len(g["runs"]) == 12 and solved[0] == "max" and sorted(solved) == sorted(
+        r["corner"] for r in g["runs"])
+    high = {r["corner"]: r["ends"][1]["level_v"] for r in g["runs"] if r["victim_state"] == "high"}
+    assert all(r["ends"][1]["ended"] for r in g["runs"])
+    assert high["min"] < high["typ"] < high["max"]
+    assert {v["source"]["kind"] for v in g["verdicts"]} == {"ibis"}
+
+
+def cut_at_the_peak(monkeypatch, g):
+    """Windows that end when the noise at the receiver of ``g``'s first run is at its peak."""
+    end = g["runs"][0]["ends"][1]
+    t = end["t_above_s"] if end["peak_above_v"] > end["peak_below_v"] else end["t_below_s"]
+    monkeypatch.setattr(G, "window_s", lambda members: t)
+
+
+def test_a_window_too_short_is_lengthened_until_the_noise_ends(tmp_path, monkeypatch):
+    path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"))
+    long = solve(path)
+    cut_at_the_peak(monkeypatch, long)
+    short = solve(path)
+    assert any("window lengthened" in w for w in short["warnings"])
+    assert not any("window lengthened" in w for w in long["warnings"])
+    for a, b in zip(long["runs"], short["runs"], strict=True):
+        assert b["ends"][1]["ended"]
+        for k in ("peak_above_v", "peak_below_v"):
+            assert b["ends"][1][k] == pytest.approx(a["ends"][1][k], abs=2e-3)
+
+
+def test_noise_that_does_not_end_is_not_judged(tmp_path, monkeypatch):
+    """Neither without a longer window, nor when the run budget has no room for it."""
+    path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"), limits={"noise_peak_v": 5.0})
+    long = solve(path)
+    assert long["verdict"] == "pass"
+    cut_at_the_peak(monkeypatch, long)
+    run, stops = G.run, []
+
+    def small_budget(*a, stop_s, **k):
+        stops.append(stop_s)
+        if stop_s > stops[0]:
+            assert k["confirm_large"] is False
+            raise ServiceError("solve_too_large", "over the budget")
+        return run(*a, stop_s=stop_s, **k)
+    monkeypatch.setattr(G, "run", small_budget)
+    for doublings in (0, 2):
+        monkeypatch.setattr(XT, "MAX_DOUBLINGS", doublings)
+        g = solve(path, confirm_large=True)
+        assert not g["runs"][0]["ends"][1]["ended"] and g["verdict"] == "not_judged"
+        assert any("has not ended by the window's end" in n["reason"] for n in g["not_judged"])
+    assert any("over the run budget" in w for w in g["warnings"])
+
+
+# ---------------------------------------------------------------------- the wrong passes
+
+def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path):
+    """Three striplines, the middle one quiet. With all three solved the noise is over the limit; without the
+    middle one its copper is held at 0 V and hides nine tenths of it, and the peak alone is far below."""
+    lines, limit = striplines("VIC", "MID", "AGG"), 0.012
+    group = {"quiet_nets": ["MID"], "limits": {"noise_peak_v": limit}, **STRIP}
+    folders = [tmp_path / n for n in ("three", "two")]
+    for f in folders:
+        f.mkdir()
+    three = solve(project(folders[0], lines, ("VIC", "MID", "AGG"), **group))
+    truth = three["noise"]["simulated_v"]
+    assert truth - three["noise"]["step_error_v"] > limit and three["verdict"] != "pass"
+    assert [(a["channel"], a["switches"]) for a in three["added_lines"]] == [("MID", False)]
+    assert three["hidden_aggressors"] == []
+    two = solve(project(folders[1], lines, ("VIC", "AGG"), **group))
+    n = two["noise"]
+    assert n["simulated_v"] < 0.2 * truth and n["simulated_v"] < 0.2 * limit
+    assert two["verdict"] == "not_judged" and two["doubts"] == []
+    assert two["hidden_aggressors"][0]["hidden_by"] == ["MID"]
+    assert n["hidden_v"] > truth                                   # the estimate alone holds the real noise
+
+
+def test_an_aggressor_left_out_does_not_pass(tmp_path):
+    """Two equal aggressors, one on each side: only one simulated, the limit between one and both."""
+    path = project(tmp_path, striplines("AGG", "VIC", "AGG2"), ("VIC", "AGG", "AGG2"),
+                   limits={"noise_peak_v": 0.235}, **STRIP)
+    both = solve(path)
+    truth = both["noise"]["simulated_v"]
+    assert truth - both["noise"]["step_error_v"] > 0.235 and both["verdict"] != "pass"
+    p = Project.load(path)
+    p.si.crosstalk[0].max_aggressors = 1
+    p.save(path)
+    one = solve(path)
+    n = one["noise"]
+    assert n["total_v"] - n["left_out_v"] < 0.235 < n["total_v"]
+    assert one["verdict"] == "not_judged" and n["total_v"] > truth
+
+
+# ---------------------------------------------------------------------- the netlist
+
+def test_the_netlist_of_a_group_holds_the_coupled_circuit(tmp_path, monkeypatch):
+    """At the quick level, only for the test's time."""
+    path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"))
+    settings = S.project_settings
+    monkeypatch.setattr(S, "project_settings", lambda p, *a, **k: settings(p, True))
+    out = tmp_path / "g.cir"
+    doc = S.si_export_spice(path, path=out, group="G", workers=1)
+    text = out.read_text(encoding="ascii")
+    assert Path(doc["netlist_file"]) == out.resolve() and doc["group"] == "G"
+    assert doc["run"].startswith("nominal, victim ")
+    assert set(doc["probes"]) == {"D1.1", "R1.1", "D2.1", "R2.1"}
+    assert ".tran" in text and str(tmp_path) not in text
+    with pytest.raises(ServiceError, match="no corner 'max'"):
+        S.si_export_spice(path, path=out, group="G", corner="max", workers=1)
+    with pytest.raises(ServiceError, match="no crosstalk group named X"):
+        S.si_export_spice(path, path=out, group="X")

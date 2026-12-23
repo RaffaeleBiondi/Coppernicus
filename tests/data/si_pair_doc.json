@@ -54,7 +54,8 @@
      "zcm_error_ohm": 0.9,
      "error_reliable": true,
      "symmetric": true,
-     "verdict": "pass"
+     "verdict": "pass",
+     "path": 0
     }
    ],
    "limits": {
@@ -91,6 +92,10 @@
        "v_diff_low_v": -1.9,
        "cm_peak_to_peak_v": 0.08,
        "skew_s": 1.2e-11,
+       "skew_error_s": 5e-13,
+       "skew_step_error_s": 2e-13,
+       "skew_line_error_s": 3e-13,
+       "skew_error_reason": "",
        "skew_reliable": true,
        "skew_reason": ""
       }
@@ -117,6 +122,26 @@
      "verdict": "pass",
      "reason": "",
      "section": 0
+    },
+    {
+     "pair": "CLK",
+     "item": "skew_s",
+     "value": 1.2e-11,
+     "value_error": 5e-13,
+     "limit": 2e-11,
+     "limit_kind": "max",
+     "source": {
+      "kind": "user",
+      "name": "skew_max_s",
+      "citation": null,
+      "text": "the user's limits"
+     },
+     "verdict": "pass",
+     "reason": "",
+     "section": null,
+     "corner": "typ",
+     "probe_p": "U4.1",
+     "probe_n": "U4.2"
     }
    ],
    "waveform_csv": "",

@@ -373,6 +373,7 @@ from coppernicus.engine.si.circuit import (
     Capacitor,
     Circuit,
     CircuitError,
+    CoupledInductors,
     CurrentSource,
     Inductor,
     Resistor,
@@ -725,6 +726,57 @@ class InductorDevice(_TwoTerminal):
         return [f"i({e.name})" for e in self.elements]
 
 
+class CoupledInductorsDevice(Device):
+    """Every :class:`~coppernicus.engine.si.circuit.CoupledInductors`: one branch current per inductor
+    (near to far), its row the inductor's with the whole row of L (:class:`InductorDevice`'s companion)."""
+
+    def __init__(self, elements):
+        super().__init__(elements)
+        self.n_branches = sum(len(e.near_nodes) for e in self.elements)
+
+    def bind(self, node_index, first_branch):
+        self.ia = np.concatenate([node_index(list(e.near_nodes)) for e in self.elements])
+        self.ib = np.concatenate([node_index(list(e.far_nodes)) for e in self.elements])
+        self.k = first_branch + np.arange(self.n_branches)
+        rows, cols, vals = [], [], []
+        at = first_branch
+        for e in self.elements:
+            n = len(e.near_nodes)
+            m = np.array(e.l_h)
+            rows.append(np.repeat(at + np.arange(n), n))
+            cols.append(np.tile(at + np.arange(n), n))
+            vals.append((0.5 * (m + m.T)).ravel())
+            at += n
+        self.rows, self.cols, self.l_h = np.concatenate(rows), np.concatenate(cols), np.concatenate(vals)
+
+    def _kcl(self, a):
+        a.add(self.ia, self.k, 1.0)
+        a.add(self.ib, self.k, -1.0)
+
+    def stamp(self, kind, a, hist):
+        r = (2.0 if kind.method == "trap" else 1.0) * self.l_h / kind.dt_s
+        self._kcl(a)
+        a.add(self.k, self.ia, 1.0)
+        a.add(self.k, self.ib, -1.0)
+        a.add(self.rows, self.cols, -r)
+        hist.add(self.rows, self.cols, -r)
+        if kind.method == "trap":
+            hist.add(self.k, self.ia, -1.0)
+            hist.add(self.k, self.ib, 1.0)
+
+    def stamp_dc(self, a, b):
+        self._kcl(a)
+        a.add(self.k, self.ia, 1.0)               # each branch a short: v(near) − v(far) = 0
+        a.add(self.k, self.ib, -1.0)
+
+    def dc_paths(self):
+        return [DcPath(f"{e.name} (branch {k + 1})", p, q, True)
+                for e in self.elements for k, (p, q) in enumerate(zip(e.near_nodes, e.far_nodes))]
+
+    def branch_names(self):
+        return [f"i({e.name}, branch {k + 1})" for e in self.elements for k in range(len(e.near_nodes))]
+
+
 class VoltageSourceDevice(_TwoTerminal):
     def __init__(self, elements):
         super().__init__(elements)
@@ -1014,6 +1066,7 @@ _DEVICES: Dict[type, type] = {
     Resistor: ResistorDevice,
     Capacitor: CapacitorDevice,
     Inductor: InductorDevice,
+    CoupledInductors: CoupledInductorsDevice,
     VoltageSource: VoltageSourceDevice,
     CurrentSource: CurrentSourceDevice,
     TableConductance: TableConductanceDevice,

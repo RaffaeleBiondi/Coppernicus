@@ -1442,4 +1442,11 @@ def proposal_text(doc: Dict[str, Any]) -> List[str]:
                  "set confirmed: true on what you checked (nothing unconfirmed is used):")
     text = yaml.safe_dump({"si": {"channels": [doc["project_entry"]]}}, sort_keys=False, allow_unicode=True)
     lines += ["  " + t for t in text.rstrip("\n").splitlines()]
+    if pair := doc.get("pair"):
+        lines.append("This looks like one side of a differential pair; the other net is "
+                     f"{pair['other_net']}. Propose its channel too, give both the same "
+                     "reference_nets, paste under si: pairs: and set confirmed: true if they are a pair "
+                     "(p and n are channel names):")
+        text = yaml.safe_dump({"si": {"pairs": [pair["entry"]]}}, sort_keys=False, allow_unicode=True)
+        lines += ["  " + t for t in text.rstrip("\n").splitlines()]
     return lines
