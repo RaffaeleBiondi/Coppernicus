@@ -2054,6 +2054,14 @@ def test_only_two_pin_parts_with_one_pin_on_each_side_are_across():
     assert [p.ref for p in topology.parts_across(b, ["CLK_P"], ["CLK_N"])] == ["C9", "R10", "U3", "U4"]
 
 
+def test_a_part_of_more_than_two_pins_on_both_sides_is_named_with_those_pins():
+    b = _pair_board([
+        ("RN1", "4x100R", (("1", "CLK_P", 30.0, 0.5), ("2", "", 31.0, 3.0), ("8", "CLK_N", 30.0, -0.5))),
+        ("U5", "", (("1", "CLK_P", 20.0, 0.5), ("2", "GND", 20.0, 3.0), ("3", "GND", 21.0, 3.0))),
+        ("R9", "100R", (("1", "CLK_P", 35.0, 0.5), ("2", "CLK_N", 35.0, -0.5)))])
+    assert topology.arrays_across(b, ["CLK_P"], ["CLK_N"]) == {"RN1": ("RN1.1", "RN1.8")}
+
+
 def test_a_side_may_be_several_nets_but_never_a_shared_one():
     b = _pair_board([("R9", "100R", (("1", "CLK_P2", 38.0, 0.5), ("2", "CLK_N", 38.0, -0.5)))])
     (part,) = [p for p in topology.parts_across(b, ["CLK_P", "CLK_P2"], ["CLK_N"]) if p.ref == "R9"]

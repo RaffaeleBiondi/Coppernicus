@@ -377,6 +377,43 @@ def test_a_neck_at_a_bend_is_not_hidden_in_the_section_around_it(tmp_path, neck,
     assert neck == 0.2 or ("CLK_N alone has 90" in own[0]["reason"] and "above 125" in own[0]["reason"])
 
 
+def _bump(high_mm):
+    """Two lines of 0.15 mm, 0.15 mm apart, 30 mm; N goes ``high_mm`` further away at 45 degrees and back."""
+    b = SY.SyntheticBoard("pair", SY.si_stackup())
+    n = [(0.0, 0.3), (5.0, 0.3), (5.0 + high_mm, 0.3 + high_mm), (5.02 + high_mm, 0.3 + high_mm),
+         (5.02 + 2 * high_mm, 0.3), (30.0, 0.3)]
+    for pin, net, line in (("1", "CLK_P", [(0.0, 0.0), (30.0, 0.0)]), ("2", "CLK_N", n)):
+        b.square_pad("U3", pin, net, *line[0], 0.1, layers=(F,), value="DRIVER")
+        for p, q in zip(line, line[1:]):
+            b.track(net, F, 0.15, p, q)
+        b.square_pad("U4", pin, net, *line[-1], 0.1, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -10.0, 40.0, 10.0), holes=())
+    return b.snapshot()
+
+
+@pytest.mark.parametrize("high_mm, verdict", [(0.16, "not_judged"), (0.25, "fail"), (0.30, "fail")])
+def test_a_bump_cut_into_short_pieces_is_no_pass(tmp_path, high_mm, verdict):
+    """112 ohm, and to 137 at the top of the bump, which is cut into pieces under 0.1 mm (0.30) or folded into
+    the sections beside it (0.16): a larger bump never passes where a smaller one does not."""
+    (pair,) = _pair(tmp_path, _bump(high_mm), quick=True, limits={"zdiff_max_ohm": 122.0})["pairs"]
+    assert pair["verdict"] == verdict
+    if high_mm == 0.30:
+        failed = [v for v in pair["verdicts"] if v["verdict"] == "fail"]
+        assert len(failed) > 2 and all("in a run of 0.38" in v["reason"] for v in failed)
+
+
+def test_a_run_under_a_tenth_of_a_millimetre_is_only_listed(tmp_path):
+    """Only the top of the bump, 0.02 mm, reaches over the limit with its error: listed as short."""
+    board = _bump(0.20)
+    (seen,) = _pair(tmp_path / "a", board, quick=True)["pairs"]
+    top = max(_coupled(seen), key=lambda s: s["zdiff_ohm"])
+    limit = top["zdiff_ohm"] + top["zdiff_error_ohm"] - 0.03
+    (pair,) = _pair(tmp_path / "b", board, quick=True, limits={"zdiff_max_ohm": limit})["pairs"]
+    row = next(s for s in _coupled(pair) if s["index"] == top["index"])
+    assert row["length_mm"] < 0.1 and row["verdict"] == "short" and pair["verdict"] == "pass"
+    assert not any(v["section"] == top["index"] for v in pair["verdicts"])
+
+
 @pytest.mark.parametrize("off_mm, verdict", [(0.0, "pass"), (3e-4, "not_judged")])
 def test_a_bend_is_no_fail_of_lines_that_stay_side_by_side(tmp_path, off_mm, verdict):
     """An exact 45 degree bend leaves nothing uncoupled. With N's corner 0.3 um off, the coupling leaves

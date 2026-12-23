@@ -330,7 +330,7 @@ def test_a_lines_own_z0_shows_what_a_sections_cuts_did_not_see():
     """N has 50 ohm as the section says, but 80 ohm ± 0.4 over 0.5 mm: Zdiff there 90 + 30, ± 1 and 0.4. In
     common mode, two lines of 60 ohm of which one is now 90: 36 ohm."""
     (odd,) = _odd([_segment(0, 20), _segment(20, 20.5, z_ohm=80.0), _segment(20.5, 40)])
-    assert (odd.start_mm, odd.end_mm, odd.run_mm, odd.line) == (20, 20.5, 0.5, "CLK_N")
+    assert (odd.start_mm, odd.end_mm, odd.line) == (20, 20.5, "CLK_N")
     assert odd.zdiff_ohm == pytest.approx(120.0) and odd.zdiff_error_ohm == pytest.approx(1.4)
     assert odd.zcm_ohm == pytest.approx(36.0) and 0.5 < odd.zcm_error_ohm < 0.6
     assert _odd([_segment(0, 40)]) == []
@@ -669,6 +669,32 @@ def test_coupling_that_is_not_modelled_is_never_a_pass(tmp_path, engine):
     assert {v["item"]: v["verdict"] for v in pair["verdicts"]} == {
         "zdiff_ohm": "pass", "skew_s": "not_judged", "coupling_modelled": "not_judged"}
     assert "CLK_N crosses CLK_P" in doc["not_judged"][-1]["reason"] and engine.doubts[0] in pair["warnings"]
+
+
+def _array(ref):
+    """Four resistors in one part: pins 1 and 8 on P and N, the others on no net."""
+    free = [(str(k), "", 36.0 + k, 3.0) for k in range(2, 8)]
+    return (ref, "4x100R", (("1", "CLK_P", 38.0, 0.25), *free, ("8", "CLK_N", 38.0, -0.25)))
+
+
+@pytest.mark.parametrize("extract_only", [False, True])
+def test_a_part_of_more_than_two_pins_on_both_lines_is_no_pass(tmp_path, engine, extract_only):
+    """What joins the lines inside it is not known: the pair names it and does not pass."""
+    limits = {"zdiff_min_ohm": 80} if extract_only else {"zdiff_min_ohm": 80, "skew_max_s": 5e-12}
+    path = _project(tmp_path, parts=[_array("RN1")], pair={"limits": limits})
+    doc = _solve(path, extract_only=extract_only)
+    (pair,) = doc["pairs"]
+    assert doc["verdict"] == pair["verdict"] == "not_judged"
+    (own,) = [v for v in pair["verdicts"] if v["item"] == "coupling_modelled"]
+    assert "RN1 has pins on both lines (RN1.1, RN1.8)" in own["reason"]
+    assert any("RN1" in w for w in pair["warnings"])
+
+
+def test_the_pairs_own_ends_may_have_more_pins(tmp_path, engine):
+    more = [(ref, value, (("3", "", x, 3.0),)) for ref, value, x in (("U3", "DRIVER", 0.0),
+                                                                        ("U4", "RECEIVER", 40.0))]
+    doc = _solve(_project(tmp_path, parts=more, pair={"limits": {"zdiff_min_ohm": 80}}))
+    assert doc["verdict"] == "pass"
 
 
 def test_an_unsymmetric_pair_is_a_stated_approximation(tmp_path, monkeypatch):

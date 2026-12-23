@@ -305,6 +305,7 @@ def test_si_export_spice_writes_the_service_netlist(tmp_path, monkeypatch):
 
     tool, given, default, relative = run_with_client(tmp_path, scenario)
     assert tool.annotations.read_only_hint is False and tool.annotations.destructive_hint is False
+    assert "not available" not in tool.input_schema["properties"]["pair"]["description"]
     direct = service.si_export_spice(project, "LINE", tmp_path / "b.cir")
     assert Path(given["netlist_file"]).read_text(encoding="ascii") == Path(direct["netlist_file"]).read_text(
         encoding="ascii")
