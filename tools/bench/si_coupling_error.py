@@ -5,10 +5,11 @@
     uv run python tools/bench/si_coupling_error.py fd DIR
     uv run python tools/bench/si_coupling_error.py hidden
 
-``run`` solves the cuts of ``tests/si_coupling_cases.py`` (sets "standard" and "broken", planes with a slot,
-an edge or none) on the meshes 8h, 4h, 2h, h and h/2, and at h in the box doubled once and twice. It appends
-each cut's matrices to DIR/<set>.jsonl and skips the cuts already there, so it can be run in parts. About 5 s
-and up to 1 GB per cut and process.
+``run`` solves the cuts of ``tests/si_coupling_cases.py`` (sets "standard"; "broken", planes with a slot, an
+edge or none; "core", dense striplines between a core and a prepreg; "fresh", more standard ones; "held",
+kept out of the choice of the Kf error's constants, only to check them) on the meshes 8h, 4h, 2h, h and h/2,
+and at h in the box doubled once and twice. It appends each cut's matrices to DIR/<set>.jsonl and skips the
+cuts already there, so it can be run in parts. About 5 s and up to 1 GB per cut and process.
 
 ``report`` states the errors of :func:`coppernicus.engine.si.coupling_error.matrix_errors` at full and at
 quick on every cut and compares them with the true ones, term by term (L, C, Kb, Kf). Truth: the values of
@@ -58,7 +59,8 @@ from coppernicus.engine.si.coupling_error import coupling_terms, matrix_errors  
 from coppernicus.engine.si.transient import simulate  # noqa: E402
 from coppernicus.engine.si.xsection import resolved, solve  # noqa: E402
 
-SETS = {"standard": K.specs, "broken": K.broken_plane_specs}
+SETS = {"standard": K.specs, "broken": K.broken_plane_specs, "core": K.core_prepreg_specs,
+        "fresh": K.fresh_specs, "held": K.held_out_specs}
 #: The rule's constants were chosen on the standard cuts below this number; the later ones check them.
 CHOSEN_ON = 170
 

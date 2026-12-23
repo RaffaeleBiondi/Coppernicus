@@ -276,6 +276,8 @@ class ChannelProposal:
     # above or below it with copper under that stretch, seen from above (module docstring, "Copper
     # under the line"); the same copper as ``overlaps``. For the caller's checks.
     covers: Tuple[Tuple[str, str, str, float], ...] = ()
+    # per entry of ``covers``: where, as the points of each stretch of centre-line (mm, seen from above)
+    cover_lines: Tuple[Tuple[Tuple[XY, ...], ...], ...] = field(default=(), repr=False, compare=False)
     # the parts of ``propose_channel``'s ``across_parts`` on the channel's nets (role "across"), the channel's
     # pin and net first
     across_parts: Tuple[Part, ...] = ()
@@ -537,13 +539,13 @@ class _Proposer:
             self._loops(g)
         if window_mm is None:
             window_mm = self._default_window(graphs)
-        references, overlaps, covers = self._references(graphs, window_mm, measure_nets)
+        references, overlaps, covers, cover_lines = self._references(graphs, window_mm, measure_nets)
         order = {s: k for k, s in enumerate(SEVERITIES)}
         issues = tuple(sorted(self.issues, key=lambda i: order[i.severity]))
         return ChannelProposal(driver if driver is not None else start, tuple(nets), tuple(series),
                                tuple(shunt), endpoints, drv, candidates, receivers, references, issues,
                                ASSUMPTIONS + tuple(across_note(p) for p in self.across), window_mm, graphs,
-                               overlaps, covers, tuple(self.across))
+                               overlaps, covers, cover_lines, tuple(self.across))
 
     def _walk(self, start: str):
         """Breadth-first from ``start`` through the series parts. Returns the nets in order, the
@@ -868,11 +870,13 @@ class _Proposer:
 
     def _references(self, graphs: Sequence[NetGraph], window_mm: float, measure_nets: Tuple[str, ...] = ()
                     ) -> Tuple[Tuple[LayerReferences, ...], Tuple[Tuple[str, str, float], ...],
-                               Tuple[Tuple[str, str, str, float], ...]]:
+                               Tuple[Tuple[str, str, str, float], ...],
+                               Tuple[Tuple[Tuple[XY, ...], ...], ...]]:
         """Per copper layer, the ground/power nets whose copper there lies within ``window_mm`` of
         the channel's copper seen from above, the longest overlap first; the overlap of every net's
         copper found there (:attr:`ChannelProposal.overlaps`); and that copper under the line on the
-        first copper layer on each side with copper under each stretch (:attr:`ChannelProposal.covers`)."""
+        first copper layer on each side with copper under each stretch (:attr:`ChannelProposal.covers`),
+        with where (:attr:`ChannelProposal.cover_lines`)."""
         channel = {g.net for g in graphs}
         pieces, lines = [], []
         lines_on: Dict[int, List[LineString]] = {}      # the track centre-lines per copper layer
@@ -939,18 +943,20 @@ class _Proposer:
         rank = {c.name: k for k, c in enumerate(copper)}
         overlaps.sort(key=lambda t: (rank[t[0]], _natural(t[1])))
         covers.sort(key=lambda t: (rank[t[0]], _natural(t[1]), rank[t[2]]))
-        return tuple(out), tuple(overlaps), tuple(covers)
+        return (tuple(out), tuple(overlaps), tuple(t[:4] for t in covers),
+                tuple(_stretches(t[4]) for t in covers))
 
     @staticmethod
     def _covers(stack: Sequence[int], name_of: Dict[int, str], centre_on: Dict[int, object],
-                measured: Dict[int, List[Tuple[str, object]]]) -> List[Tuple[str, str, str, float]]:
-        """(layer, net, line layer, mm) of the copper under the line (:attr:`ChannelProposal.covers`):
+                measured: Dict[int, List[Tuple[str, object]]]
+                ) -> List[Tuple[str, str, str, float, object]]:
+        """(layer, net, line layer, mm, where) of the copper under the line (:attr:`ChannelProposal.covers`):
         from each layer the channel's tracks are on, on each side in the stackup's order, the copper
         layers are walked outward; on each, every net's measured copper under the stretches of
         centre-line still uncovered is measured, and that layer's copper then shields those stretches
         from the layers further away (FS-1, the Step D coordinator's note: the FIRST copper layer with
         copper under a stretch, not only the next layer)."""
-        out: List[Tuple[str, str, str, float]] = []
+        out: List[Tuple[str, str, str, float, object]] = []
         for line_id, line in centre_on.items():
             k = stack.index(line_id)
             for step in (-1, 1):
@@ -959,9 +965,9 @@ class _Proposer:
                 while 0 <= j < len(stack) and not left.is_empty:
                     here = measured.get(stack[j], [])
                     for net, ref in here:
-                        mm = float(left.intersection(ref).length)
-                        if mm > TOLERANCE_MM:
-                            out.append((name_of[stack[j]], net, name_of[line_id], mm))
+                        over = left.intersection(ref)
+                        if over.length > TOLERANCE_MM:
+                            out.append((name_of[stack[j]], net, name_of[line_id], float(over.length), over))
                     if here:
                         left = left.difference(shapely.union_all([ref for _, ref in here]))
                     j += step
@@ -1010,6 +1016,13 @@ class _Proposer:
 
 
 # ---------------------------------------------------------------------- geometry
+
+def _stretches(lines) -> Tuple[Tuple[XY, ...], ...]:
+    """The lines of a geometry, joined where they meet end to end, as points."""
+    parts = [g for g in shapely.get_parts(lines) if g.geom_type == "LineString" and g.length > TOLERANCE_MM]
+    joined = shapely.line_merge(shapely.union_all(parts)) if parts else None
+    return tuple(tuple(map(tuple, g.coords)) for g in shapely.get_parts(joined)) if parts else ()
+
 
 def _polygons(geom) -> List[Polygon]:
     return [g for g in getattr(geom, "geoms", [geom]) if g.geom_type == "Polygon" and not g.is_empty]

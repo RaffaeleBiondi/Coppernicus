@@ -123,7 +123,7 @@ import bisect
 import hashlib
 import math
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import shapely
@@ -146,6 +146,7 @@ from coppernicus.engine.si.topology import (
     NetGraph,
     Path,
 )
+from coppernicus.engine.si.via_holes import ViaHole, via_holes
 from coppernicus.engine.si.xsection import (
     GRID_MM,
     ROLE_REFERENCE,
@@ -2317,6 +2318,15 @@ class PathCutter:
         self._frames: Dict[Tuple[int, Optional[float]], tuple] = {}
         self._cuts: Dict[Tuple[float, Optional[float], Optional[float]], Cut] = {}
         self._bounds: Dict[Optional[float], Tuple[List[float], List[float], bool]] = {}
+        self._rims: Optional[Tuple[ViaRim, ...]] = None
+
+    @property
+    def via_rims(self) -> Tuple["ViaRim", ...]:
+        """Where the plane next to the line is open for one via's clearance hole (:class:`ViaRim`), in path
+        order; found when first asked."""
+        if self._rims is None:
+            self._rims = _via_rims(self)
+        return self._rims
 
     @property
     def default(self) -> ChannelSections:
@@ -2533,3 +2543,149 @@ class PathCutter:
             if any(c.net in self.reference_nets.get(x, ()) for x in spanned):
                 out.add((c.net, c.layer))
         return tuple(sorted(out))
+
+
+#: 0 V copper is the plane a line faces when it covers the line's width and, on each side, this many times its
+#: distance from it: a track under the line is no plane.
+PLANE_BESIDE = 1.0
+_FACE_TOL_MM = 1e-6
+
+
+def facing_height_mm(line: CutCopper, copper: Sequence[CutCopper], *, beside: float = PLANE_BESIDE,
+                     members: Sequence[str] = ()) -> Optional[float]:
+    """The distance (mm) from ``line`` to the nearest plane it faces in a cut, below or above: the nearest of
+    ``copper`` (a cut's) that is neither net-less nor of a net of ``members`` and covers the line's width
+    and ``beside`` times its distance on each side. None: no such copper."""
+    best = None
+    for c in copper:
+        if c.role == ROLE_FLOATING or c.net in members:
+            continue
+        d = max(c.z0_mm - line.z1_mm, line.z0_mm - c.z1_mm)
+        if d > 0.0 and (best is None or d < best) and c.u0_mm <= line.u0_mm - beside * d + _FACE_TOL_MM and (
+                c.u1_mm >= line.u1_mm + beside * d - _FACE_TOL_MM):
+            best = d
+    return best
+
+
+#: A section's end cuts are looked at this far inside it (mm), where a hole's edge moves by less than the next
+#: one, which is what may stay open between a plane and its filled hole.
+_RIM_INSET_MM, _RIM_TOL_MM = 1e-5, 5e-3
+
+
+class ViaRim(NamedTuple):
+    """A stretch of line (``start_mm`` to ``end_mm`` of its path) where the plane of a confirmed reference
+    net on ``layer`` would be the one it faces, were it not open for the clearance hole of one via of
+    ``net`` (:mod:`~coppernicus.engine.si.via_holes`); the line's own vias too. ``bare``: it faces no other
+    plane of a confirmed reference net there. Never longer than the hole is across."""
+    start_mm: float
+    end_mm: float
+    net: str
+    layer: str
+    bare: bool
+
+
+def _via_rims(cutter: PathCutter) -> Tuple[ViaRim, ...]:
+    runs: List[Tuple[ViaHole, List[ViaRim]]] = []       # the stretches over one hole, one after the other
+    for s in cutter.default.sections:
+        gap = min(cutter.layer_gaps_mm(s.layer_id))
+        open_ = []                      # (path position, cut, what it faces) with no plane next to it
+        inset = min(_RIM_INSET_MM, 0.25 * (s.end_mm - s.start_mm))
+        at_cut = ((s.start_mm + inset, s.cut_start), (s.end_mm - inset, s.cut_end),
+                  (0.5 * (s.start_mm + s.end_mm), s.cut))
+        for at, c in {id(c): (at, c) for at, c in at_cut}.values():
+            sure = cutter.references(c)
+            h = facing_height_mm(c.signal, [x for x in c.copper if (x.net, x.layer) in sure])
+            if h is None or h > gap * (1.0 + 1e-3):
+                open_.append((at, c, h))
+        hole = _hole_over(cutter, s, open_) if open_ else None
+        if hole is None:
+            continue
+        x = ViaRim(s.start_mm, s.end_mm, hole.net, cutter.layer(hole.layer_id).name,
+                   any(h is None for _, _, h in open_))
+        if not runs or runs[-1][0][:4] != hole[:4] or x.start_mm - runs[-1][1][-1].end_mm > _FACE_TOL_MM:
+            runs.append((hole, [x]))
+        elif runs[-1][1][-1].bare == x.bare:
+            runs[-1][1][-1] = runs[-1][1][-1]._replace(end_mm=x.end_mm)
+        else:
+            runs[-1][1].append(x)
+    return tuple(x for hole, xs in runs if xs[-1].end_mm - xs[0].start_mm <= hole.extent_mm + GRID_MM
+                 for x in xs)
+
+
+def _hole_over(cutter: PathCutter, s: Section, open_: Sequence[tuple]) -> Optional[ViaHole]:
+    """The one clearance hole that, filled, would give the line of ``s`` a nearer plane in each of
+    ``open_``."""
+    window, places = cutter.layer_window_mm(s.layer_id), []
+    for at, c, h in open_:
+        k, x = cutter.locate(at)
+        p, n = cutter._piece(k, None)[0].line(x)
+        places.append((LineString([p - window * n, p + window * n]), p, n, c, h))
+    around = shapely.union_all([Point(p) for _, p, *_ in places])
+    line = cutter.layer(s.layer_id)
+    planes = sorted((max(q.z_bottom_mm - line.z_top_mm, line.z_bottom_mm - q.z_top_mm), q.id, q.name)
+                    for q in cutter._cu if q.id != s.layer_id)
+    for d, layer_id, name in planes:
+        nets = cutter.reference_nets.get(name)
+        if not nets or d >= window / 3:
+            continue
+        for hole in via_holes(cutter._snap).at(layer_id, nets, around, max(2 * d + s.width_mm, window / 6)):
+            if all(_fills(hole, cutter, *place) for place in places):
+                return hole
+    return None
+
+
+def _fills(hole: ViaHole, cutter: PathCutter, across: LineString, p, n, cut: Cut, h: Optional[float]) -> bool:
+    """Whether the line of ``cut`` faces ``hole``'s plane once it is filled, nearer than what it faces
+    (``h``)."""
+    layer, line = cutter.layer(hole.layer_id), cut.signal
+    d = max(layer.z_bottom_mm - line.z1_mm, line.z0_mm - layer.z_top_mm)
+    if d <= 0.0 or (h is not None and h <= d * (1.0 + 1e-3)):
+        return False
+    spans = [(c.u0_mm, c.u1_mm) for c in cut.copper if c.layer == layer.name and c.net == hole.plane_net]
+    for g in shapely.get_parts(shapely.intersection(across, hole.polygon)):
+        us = [float((np.asarray(q) - p) @ n) for q in g.coords]
+        if us:
+            spans.append((min(us), max(us)))
+    lo, hi = line.u0_mm - PLANE_BESIDE * d, line.u1_mm + PLANE_BESIDE * d
+    for a, b in sorted(spans):
+        if a <= lo + _RIM_TOL_MM:
+            lo = max(lo, b)
+    return lo >= hi - _RIM_TOL_MM
+
+
+class LineHeight(NamedTuple):
+    """The height of a line over the plane it faces, along [``start_mm``, ``end_mm``] of its path; ``found``
+    False: it faces no plane there, and ``height_mm`` is the largest distance known for it. ``rim``: the
+    stretch is a :class:`ViaRim`: no slot and no plane's end."""
+    start_mm: float
+    end_mm: float
+    height_mm: float
+    found: bool
+    rim: Optional[ViaRim] = None
+
+    @property
+    def bare_rim(self) -> bool:
+        """No confirmed plane, but only for one via's clearance hole: no line there, as at a via."""
+        return self.rim is not None and self.rim.bare
+
+
+def line_heights(cutter: PathCutter, members: Sequence[str] = ()) -> List[LineHeight]:
+    """The height of a path's line over the plane it faces, stretch by stretch (its line sections at the
+    default window; pads, vias and branches are left out): the largest of a section's cuts
+    (:func:`facing_height_mm`). Where one of them faces none, the largest of what is known: the dielectric
+    gaps to the next copper layers and the heights found elsewhere on the path. ``members``: the nets that
+    are no plane, whatever their copper."""
+    secs, rims = cutter.default.sections, cutter.via_rims
+    found = [[facing_height_mm(c.signal, c.copper, members=members) for c in {id(c): c for c in (
+        s.cut_start, s.cut, s.cut_end)}.values()] for s in secs]
+    known = max((h for hs in found for h in hs if h is not None), default=0.0)
+    out: List[LineHeight] = []
+    for s, hs in zip(secs, found):
+        ok = None not in hs
+        h = round(max(hs) if ok else max(known, *cutter.layer_gaps_mm(s.layer_id)), 6)
+        rim = next((x for x in rims if x.start_mm < s.end_mm and x.end_mm > s.start_mm), None)
+        if out and out[-1][2:] == (h, ok, rim) and s.start_mm - out[-1].end_mm <= _FACE_TOL_MM:
+            out[-1] = out[-1]._replace(end_mm=s.end_mm)
+        else:
+            out.append(LineHeight(s.start_mm, s.end_mm, h, ok, rim))
+    return out
